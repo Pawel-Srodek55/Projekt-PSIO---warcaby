@@ -1,0 +1,35 @@
+# Automatyczna analiza strategii i błędów graczy w warcaby
+
+Projekt systemu wizyjnego do automatycznego odtwarzania przebiegu partii warcabów z nagrania wideo, oceny strategicznej ruchów, klasyfikacji błędów oraz określania stylu gry.
+
+## Struktura projektu
+
+### Pliki kodu
+- `utils.py` (odpowiednik pliku nagłówkowego `.h`) – zawiera stałe, parametry konfiguracyjne (progi HSV, wymiary planszy, mapowanie pól `a1`–`h8`, bazę otwarć), struktury danych (stan planszy, ruch) oraz wszystkie funkcje pomocnicze:
+  - kalibracja kamery i transformacja homograficzna (widok z góry),
+  - detekcja pionków i damek (YOLO lub klasyczna analiza koloru/kształtu),
+  - wykrywanie zdarzeń (bicie, bicie wielokrotne, promocja na damkę),
+  - silnik warcabowy (Minimax z odcięciami alfa-beta) do wyznaczania najlepszego ruchu,
+  - klasyfikacja błędów (błąd taktyczny, przeoczenie bicia, utrata damki, zły debiut),
+  - obliczanie metryk stylu gry (średnia długość ruchu, liczba bić, liczba dam, czas między ruchami, błędy strategiczne) oraz poziomu gracza (początkujący / średniozaawansowany / zaawansowany),
+  - obliczanie skuteczności algorytmów (`precision`, `recall`, `F1-score`) i generowanie wykresów do raportu.
+- `main.py` (odpowiednik `main.c`) – główny skrypt uruchomieniowy:
+  - importuje `utils`,
+  - wczytuje dane kalibracyjne oraz nagranie wideo,
+  - przetwarza klatki w pętli i śledzi stabilne stany planszy (odfiltrowując zasłonięcia ręką),
+  - zapisuje historię partii i wywołuje wygenerowanie końcowego raportu.
+
+### Pliki danych i zasobów (do uzupełnienia)
+- `calibration.npz` – zapisana macierz kamery i współczynniki dystorsji z jednorazowej kalibracji.
+- `best.pt` – wagi wytrenowanego modelu YOLO do detekcji pionków i damek (opcjonalnie, jeśli wybierzesz detekcję ML zamiast klasycznej analizy obrazu).
+- `partia.mp4` – wejściowe nagranie wideo z kamery rejestrujące rozgrywkę.
+
+### Pliki wynikowe (generowane po uruchomieniu)
+- `raport.pdf` – końcowy raport zawierający opis zastosowanych metod analizy obrazu, wyniki ewaluacji (`precision`, `recall`, `F1-score`), zapis partii w notacji algebraicznej, wykaz błędów, profil stylu gry oraz wykresy.
+
+## Etapy działania systemu
+1. **Kalibracja i lokalizacja planszy** – usunięcie dystorsji, wykrycie narożników, transformacja homograficzna do widoku z góry i podział na 64 pola (`a1`–`h8`).
+2. **Detekcja pionków** – klasyfikacja zawartości każdego pola (puste, biały/czarny pionek, biała/czarna damka).
+3. **Rekonstrukcja partii** – porównywanie stabilnych stanów planszy, zapis ruchów (np. `c3->d4`) oraz wykrywanie bić i promocji.
+4. **Analiza strategiczna i klasyfikacja błędów** – porównanie ruchu gracza z ruchem silnika warcabowego i przypisanie kategorii błędów.
+5. **Analiza stylu gry i raportowanie** – wyznaczenie profilu gracza, ocena jakości detekcji i zapis raportu końcowego.
