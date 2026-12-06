@@ -29,6 +29,7 @@ def main():
     H, corners = utils.find_board_homography(ref_frame)
     utils.save_calibration(camera_matrix, dist_coeffs, H, corners, output_path=calib_path)
 
+    H_inv = np.linalg.inv(H)
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
     while True:
@@ -40,7 +41,31 @@ def main():
         frame = utils.preprocess_frame(raw_frame, camera_matrix, dist_coeffs)
         board_8x8, fields = utils.warp_and_split_board(frame, H)
 
-        cv2.imshow('Wyprostowana plansza 8x8', board_8x8)
+        preview = frame.copy()
+        for i in range(9):
+            pos = i * (utils.BOARD_SIZE / 8.0)
+            line_pts = np.array(
+                [[[pos, 0]], [[pos, utils.BOARD_SIZE]], [[0, pos]], [[utils.BOARD_SIZE, pos]]],
+                dtype=np.float32
+            )
+            proj = cv2.perspectiveTransform(line_pts, H_inv).reshape(4, 2).astype(np.int32)
+            col = (0, 255, 0) if i in (0, 8) else (0, 200, 120)
+            thick = 3 if i in (0, 8) else 1
+            cv2.line(preview, tuple(proj[0]), tuple(proj[1]), col, thick)
+            cv2.line(preview, tuple(proj[2]), tuple(proj[3]), col, thick)
+
+        preview_small = cv2.resize(preview, (0, 0), fx=0.48, fy=0.48)
+
+        vis_grid = board_8x8.copy()
+        for name, info in fields.items():
+            x1, y1, x2, y2 = info['bbox']
+            cv2.rectangle(vis_grid, (x1, y1), (x2, y2), (0, 255, 0), 1)
+            if info['is_dark']:
+                cv2.putText(vis_grid, name, (x1 + 8, y1 + 22),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
+        cv2.imshow('Automatyczna detekcja siatki', preview_small)
+        cv2.imshow('Wyprostowana plansza 8x8', vis_grid)
 
         if cv2.waitKey(20) & 0xFF == 27:
             break
