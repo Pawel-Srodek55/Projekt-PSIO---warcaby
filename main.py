@@ -6,6 +6,7 @@ import utils
 def main():
     video_path = 'partia.mp4'
     calib_path = 'calibration.npz'
+    model_path = 'best.pt'
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -27,7 +28,12 @@ def main():
 
     ref_frame = np.median(np.stack(init_frames, axis=0), axis=0).astype(np.uint8)
     H, corners = utils.find_board_homography(ref_frame)
+    active_parity = utils.detect_active_parity(ref_frame, H)
+    color_ref = utils.calibrate_piece_colors(ref_frame, H, active_parity=active_parity)
     utils.save_calibration(camera_matrix, dist_coeffs, H, corners, output_path=calib_path)
+
+    yolo_model = utils.load_piece_detector(model_path)
+    smoother = utils.BoardStateSmoother(window_size=5)
 
     H_inv = np.linalg.inv(H)
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -39,7 +45,11 @@ def main():
             continue
 
         frame = utils.preprocess_frame(raw_frame, camera_matrix, dist_coeffs)
-        board_8x8, fields = utils.warp_and_split_board(frame, H)
+        board_8x8, fields = utils.warp_and_split_board(frame, H, active_parity=active_parity)
+        board_state, fields = utils.detect_pieces(
+            board_8x8, fields, yolo_model=yolo_model, color_ref=color_ref
+        )
+        board_state, fields = smoother.update(board_state, fields)
 
         preview = frame.copy()
         for i in range(9):
@@ -63,6 +73,8 @@ def main():
             if info['is_dark']:
                 cv2.putText(vis_grid, name, (x1 + 8, y1 + 22),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
+        vis_grid = utils.draw_detected_pieces(vis_grid, fields)
 
         cv2.imshow('Automatyczna detekcja siatki', preview_small)
         cv2.imshow('Wyprostowana plansza 8x8', vis_grid)
