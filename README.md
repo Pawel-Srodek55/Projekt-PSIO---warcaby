@@ -33,3 +33,11 @@ Projekt systemu wizyjnego do automatycznego odtwarzania przebiegu partii warcab�
 3. **Rekonstrukcja partii** – porównywanie stabilnych stanów planszy, zapis ruchów (np. `c3->d4`) oraz wykrywanie bić i promocji.
 4. **Analiza strategiczna i klasyfikacja błędów** – porównanie ruchu gracza z ruchem silnika warcabowego i przypisanie kategorii błędów.
 5. **Analiza stylu gry i raportowanie** – wyznaczenie profilu gracza, ocena jakości detekcji i zapis raportu końcowego.
+
+## Uruchamianie detekcji
+
+- Kamera na żywo — `python main.py --camera 0`. Zostaw pustą planszę w podglądzie, zdejmij ręce i naciśnij **E**. Ustaw pionki po pojawieniu się komunikatu „Wzorzec gotowy”. Kamera i plansza powinny pozostać w tym samym położeniu podczas gry.
+- Nagranie z klatką pustej planszy — `python main.py --video partia.mp4 --empty-reference pusta.png`. Wzorzec musi mieć ten sam kadr, orientację i rozdzielczość co nagranie. Program sam obraca obraz tak jak w trybie kamery.
+- Przykładowe nagranie bez pustej klatki — `python main.py`. Ten tryb używa dotychczasowej klasyfikacji pól.
+
+Podczas ruchu lub dużego zasłonięcia program pokazuje ostatni zatwierdzony stan. Aktualizuje go po trzech zgodnych odczytach na spokojnym obrazie. Wciśnij **Esc**, aby zakończyć podgląd.
