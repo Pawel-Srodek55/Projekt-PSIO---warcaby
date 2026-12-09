@@ -54,8 +54,20 @@ def save_calibration(camera_matrix, dist_coeffs, homography, corners, output_pat
     )
 
 
-def preprocess_frame(frame, camera_matrix=None, dist_coeffs=None):
-    if camera_matrix is not None and dist_coeffs is not None:
+def create_undistort_maps(frame_shape, camera_matrix, dist_coeffs):
+    if not np.any(dist_coeffs):
+        return None
+
+    h, w = frame_shape[:2]
+    return cv2.initUndistortRectifyMap(
+        camera_matrix, dist_coeffs, None, camera_matrix, (w, h), cv2.CV_16SC2
+    )
+
+
+def preprocess_frame(frame, camera_matrix=None, dist_coeffs=None, *, undistort_maps=None):
+    if undistort_maps is not None:
+        frame = cv2.remap(frame, *undistort_maps, interpolation=cv2.INTER_LINEAR)
+    elif camera_matrix is not None and dist_coeffs is not None and np.any(dist_coeffs):
         frame = cv2.undistort(frame, camera_matrix, dist_coeffs)
     return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
@@ -265,8 +277,11 @@ def normalize_board_illumination(board_8x8, active_parity=1):
 
     illum_map = cv2.resize(grid, (w, h), interpolation=cv2.INTER_CUBIC)
     target_bgr = np.mean(grid[known], axis=0)
-    normalized = board_8x8.astype(np.float32) * (target_bgr / np.maximum(illum_map, 25.0))
-    return np.clip(normalized, 0, 255).astype(np.uint8)
+    # Reuse the full-size buffer for the gain and then the normalized pixels.
+    np.maximum(illum_map, 25.0, out=illum_map)
+    np.divide(target_bgr, illum_map, out=illum_map)
+    np.multiply(board_8x8, illum_map, out=illum_map, dtype=np.float32)
+    return np.clip(illum_map, 0, 255, out=illum_map).astype(np.uint8)
 
 
 def warp_and_split_board(frame, H, board_size=BOARD_SIZE, active_parity=1):
@@ -376,11 +391,9 @@ def load_piece_detector(model_path='best.pt'):
     return None
 
 
-def _detect_brown_piece(roi, color_ref=None, margin=6):
+def _detect_brown_piece(roi, bgr, val, color_ref=None, margin=6):
     h, w = roi.shape[:2]
-    bgr = roi.astype(np.float32)
     b, g, r = bgr[:, :, 0], bgr[:, :, 1], bgr[:, :, 2]
-    val = np.max(bgr, axis=2)
 
     min_score = 18.0
     max_val = 128.0
@@ -441,11 +454,10 @@ def _detect_brown_piece(roi, color_ref=None, margin=6):
     return (WHITE_KING if is_king else WHITE_PAWN), best_conf, best_center
 
 
-def _detect_black_piece(roi, color_ref=None, margin=8):
+def _detect_black_piece(roi, bgr, val, color_ref=None, margin=8):
     h, w = roi.shape[:2]
-    bgr = roi.astype(np.float32)
-    val = np.max(bgr, axis=2)
-    chroma = val - np.min(bgr, axis=2)
+    b, g, r = bgr[:, :, 0], bgr[:, :, 1], bgr[:, :, 2]
+    chroma = val - np.minimum(np.minimum(b, g), r)
 
     if color_ref is not None:
         empty_val = color_ref['empty_val']
@@ -510,11 +522,14 @@ def _detect_black_piece(roi, color_ref=None, margin=8):
 
 
 def _classify_field_classic(roi, color_ref=None):
-    brown_res = _detect_brown_piece(roi, color_ref=color_ref)
+    bgr = roi.astype(np.float32)
+    b, g, r = bgr[:, :, 0], bgr[:, :, 1], bgr[:, :, 2]
+    val = np.maximum(np.maximum(b, g), r)
+    brown_res = _detect_brown_piece(roi, bgr, val, color_ref=color_ref)
     if brown_res is not None:
         return brown_res
 
-    black_res = _detect_black_piece(roi, color_ref=color_ref)
+    black_res = _detect_black_piece(roi, bgr, val, color_ref=color_ref)
     if black_res is not None:
         return black_res
 
@@ -592,13 +607,22 @@ class BoardStateSmoother:
         self.max_black = max_black
 
     def update(self, board_state, fields):
-        self.history.append(board_state.copy())
+        self.history.append({
+            name: (label, fields[name]['conf'], fields[name]['center'])
+            for name, label in board_state.items()
+        })
         stable_state = {}
         for name in board_state:
-            votes = Counter(frame_state[name] for frame_state in self.history)
+            votes = Counter(frame_state[name][0] for frame_state in self.history)
             winner = votes.most_common(1)[0][0]
+            _, conf, center = next(
+                frame_state[name] for frame_state in reversed(self.history)
+                if frame_state[name][0] == winner
+            )
             stable_state[name] = winner
             fields[name]['piece'] = winner
+            fields[name]['conf'] = conf
+            fields[name]['center'] = center
         return enforce_piece_count_limit(stable_state, fields, max_white=self.max_white, max_black=self.max_black)
 
 

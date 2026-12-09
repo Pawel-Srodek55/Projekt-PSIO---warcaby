@@ -14,14 +14,16 @@ def main():
 
     init_frames = []
     camera_matrix, dist_coeffs = None, None
+    undistort_maps = None
     for idx in range(30):
         ret, raw = cap.read()
         if not ret:
             break
         if camera_matrix is None:
             camera_matrix, dist_coeffs = utils.create_default_camera_params(raw.shape)
+            undistort_maps = utils.create_undistort_maps(raw.shape, camera_matrix, dist_coeffs)
         if idx % 2 == 0:
-            init_frames.append(utils.preprocess_frame(raw, camera_matrix, dist_coeffs))
+            init_frames.append(utils.preprocess_frame(raw, undistort_maps=undistort_maps))
 
     if not init_frames:
         raise RuntimeError("Plik partia.mp4 nie zawiera klatek wideo.")
@@ -44,7 +46,7 @@ def main():
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             continue
 
-        frame = utils.preprocess_frame(raw_frame, camera_matrix, dist_coeffs)
+        frame = utils.preprocess_frame(raw_frame, undistort_maps=undistort_maps)
         board_8x8, fields = utils.warp_and_split_board(frame, H, active_parity=active_parity)
         board_state, fields = utils.detect_pieces(
             board_8x8, fields, yolo_model=yolo_model, color_ref=color_ref
