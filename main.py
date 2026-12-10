@@ -1,55 +1,159 @@
+import argparse
+
 import cv2
 import numpy as np
+
 import utils
+from board_detection import ReferencePieceDetector, StableBoardTracker
 
 
-def main():
-    video_path = 'partia.mp4'
-    calib_path = 'calibration.npz'
-    model_path = 'best.pt'
+PREVIEW_WINDOW = 'Automatyczna detekcja siatki'
 
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError("Nie mozna otworzyc pliku partia.mp4")
 
-    init_frames = []
-    camera_matrix, dist_coeffs = None, None
-    for idx in range(30):
-        ret, raw = cap.read()
-        if not ret:
+def video_position(cap, fps):
+    index = max(0, int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1)
+    milliseconds = cap.get(cv2.CAP_PROP_POS_MSEC)
+    seconds = milliseconds / 1000 if np.isfinite(milliseconds) and milliseconds > 0 else None
+    if seconds is None and fps:
+        seconds = index / fps
+    return index, seconds
+
+
+def draw_debug_view(grid, fields, tracker, show_raw, index, seconds, confirmation):
+    height = grid.shape[0]
+    view = cv2.copyMakeBorder(grid, 0, 68, 0, 0, cv2.BORDER_CONSTANT)
+    if fields is not None:
+        utils.draw_detected_pieces(view, fields)
+
+    time_display = '--:--.---'
+    if seconds is not None:
+        minutes, remainder = divmod(round(seconds * 1000), 60_000)
+        whole_seconds, milliseconds = divmod(remainder, 1000)
+        time_display = f'{minutes:02d}:{whole_seconds:02d}.{milliseconds:03d}'
+
+    mode = 'Surowa detekcja' if show_raw else 'Stan zatwierdzony'
+    if not show_raw and fields is None:
+        mode = 'Brak zatwierdzonego stanu'
+    reasons = {'motion': 'Ruch', 'occlusion': 'Zasloniecie siatki',
+               'visibility': 'Slaba widocznosc siatki'}
+    if tracker.blocked:
+        status = reasons[tracker.block_reason] + ' - aktualizacja wstrzymana'
+    elif tracker.reads >= tracker.required_reads:
+        status = 'Stan potwierdzony'
+    elif tracker.unstable:
+        status = 'Niestabilny wynik'
+    else:
+        status = confirmation if tracker.state is None else 'Potwierdzanie nowego stanu'
+    progress = min(tracker.reads, tracker.required_reads)
+    cv2.putText(view, f'Klatka {index + 1}  |  {time_display}  |  {mode}  |  D: widok',
+                (12, height + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 1)
+    cv2.putText(view, f'{status}  |  Zgodne odczyty: {progress}/{tracker.required_reads}',
+                (12, height + 51), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 255), 1)
+    return view
+
+
+def median_reference(cap, first_frame, undistort_maps):
+    frames = [utils.preprocess_frame(first_frame, undistort_maps=undistort_maps)]
+    for idx in range(1, 30):
+        ok, raw = cap.read()
+        if not ok:
             break
-        if camera_matrix is None:
-            camera_matrix, dist_coeffs = utils.create_default_camera_params(raw.shape)
         if idx % 2 == 0:
-            init_frames.append(utils.preprocess_frame(raw, camera_matrix, dist_coeffs))
+            frames.append(utils.preprocess_frame(raw, undistort_maps=undistort_maps))
+    return np.median(np.stack(frames, axis=0), axis=0).astype(np.uint8)
 
-    if not init_frames:
-        raise RuntimeError("Plik partia.mp4 nie zawiera klatek wideo.")
 
-    ref_frame = np.median(np.stack(init_frames, axis=0), axis=0).astype(np.uint8)
+def capture_empty_reference(cap, first_frame, undistort_maps):
+    raw = first_frame
+    while True:
+        frame = utils.preprocess_frame(raw, undistort_maps=undistort_maps)
+        preview = cv2.resize(frame, (0, 0), fx=0.48, fy=0.48)
+        cv2.putText(preview, 'Oproznij plansze i nacisnij E. Esc konczy.',
+                    (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+        cv2.imshow(PREVIEW_WINDOW, preview)
+        key = cv2.waitKey(20) & 0xFF
+        if key in (ord('e'), ord('E')):
+            return frame
+        if key == 27:
+            return None
+        ok, raw = cap.read()
+        if not ok:
+            raise RuntimeError('Nie mozna odczytac klatki z kamery.')
+
+
+def run(cap, use_camera, reference_path, *, debug=False):
+    ok, raw = cap.read()
+    if not ok:
+        raise RuntimeError('Brak klatek w zrodle obrazu.')
+    camera_matrix, dist_coeffs = utils.create_default_camera_params(raw.shape)
+    undistort_maps = utils.create_undistort_maps(raw.shape, camera_matrix, dist_coeffs)
+
+    has_empty_reference = reference_path is not None or use_camera
+    if reference_path is not None:
+        image = cv2.imread(reference_path)
+        if image is None or image.shape != raw.shape:
+            raise RuntimeError('Wzorzec musi byc klatka w tej samej rozdzielczosci co zrodlo obrazu.')
+        ref_frame = utils.preprocess_frame(image, undistort_maps=undistort_maps)
+    elif use_camera:
+        ref_frame = capture_empty_reference(cap, raw, undistort_maps)
+        if ref_frame is None:
+            return
+    else:
+        ref_frame = median_reference(cap, raw, undistort_maps)
+
     H, corners = utils.find_board_homography(ref_frame)
     active_parity = utils.detect_active_parity(ref_frame, H)
-    color_ref = utils.calibrate_piece_colors(ref_frame, H, active_parity=active_parity)
-    utils.save_calibration(camera_matrix, dist_coeffs, H, corners, output_path=calib_path)
+    board_dimensions = (utils.BOARD_SIZE, utils.BOARD_SIZE)
+    initial_board = cv2.warpPerspective(ref_frame, H, board_dimensions)
+    layout = utils.split_board(initial_board, active_parity=active_parity)
+    utils.save_calibration(camera_matrix, dist_coeffs, H, corners)
+    if has_empty_reference:
+        detect = ReferencePieceDetector(initial_board, active_parity).detect
+        if use_camera:
+            print('Wzorzec gotowy. Mozesz ustawic pionki.')
+    else:
+        color_ref = utils.calibrate_piece_colors(ref_frame, H, active_parity=active_parity)
+        yolo_model = utils.load_piece_detector()
 
-    yolo_model = utils.load_piece_detector(model_path)
-    smoother = utils.BoardStateSmoother(window_size=5)
+        def detect(board):
+            board = utils.normalize_board_illumination(board, active_parity=active_parity)
+            fields = utils.split_board(board, active_parity=active_parity)
+            return utils.detect_pieces(board, fields, yolo_model=yolo_model, color_ref=color_ref)
 
     H_inv = np.linalg.inv(H)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    tracker = StableBoardTracker(initial_board, active_parity=active_parity)
+    paused = False
+    show_raw = False
+    raw_fields = None
+    confirmation = 'Potwierdzanie po starcie'
+    detect_for_tracker = detect
+    if not use_camera:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    if debug:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = fps if np.isfinite(fps) and fps > 0 else None
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+        def detect_for_tracker(board):
+            nonlocal raw_fields
+            state, raw_fields = detect(board)
+            return state, raw_fields
 
     while True:
-        ret, raw_frame = cap.read()
-        if not ret:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            continue
+        ok, raw_frame = cap.read()
+        if not ok:
+            if use_camera or not cap.set(cv2.CAP_PROP_POS_FRAMES, 0):
+                break
+            ok, raw_frame = cap.read()
+            if not ok:
+                break
+            tracker.reset()
+            confirmation = 'Potwierdzanie po przewinieciu'
 
-        frame = utils.preprocess_frame(raw_frame, camera_matrix, dist_coeffs)
-        board_8x8, fields = utils.warp_and_split_board(frame, H, active_parity=active_parity)
-        board_state, fields = utils.detect_pieces(
-            board_8x8, fields, yolo_model=yolo_model, color_ref=color_ref
-        )
-        board_state, fields = smoother.update(board_state, fields)
+        frame = utils.preprocess_frame(raw_frame, undistort_maps=undistort_maps)
+        board = cv2.warpPerspective(frame, H, board_dimensions)
+        raw_fields = None
+        fields = tracker.update(board, detect_for_tracker)
 
         preview = frame.copy()
         for i in range(9):
@@ -66,24 +170,94 @@ def main():
 
         preview_small = cv2.resize(preview, (0, 0), fx=0.48, fy=0.48)
 
-        vis_grid = board_8x8.copy()
-        for name, info in fields.items():
+        vis_grid = board.copy()
+        for name, info in layout.items():
             x1, y1, x2, y2 = info['bbox']
             cv2.rectangle(vis_grid, (x1, y1), (x2, y2), (0, 255, 0), 1)
             if info['is_dark']:
                 cv2.putText(vis_grid, name, (x1 + 8, y1 + 22),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
-        vis_grid = utils.draw_detected_pieces(vis_grid, fields)
+        cv2.imshow(PREVIEW_WINDOW, preview_small)
 
-        cv2.imshow('Automatyczna detekcja siatki', preview_small)
-        cv2.imshow('Wyprostowana plansza 8x8', vis_grid)
+        if not debug:
+            if fields is not None:
+                utils.draw_detected_pieces(vis_grid, fields)
+            if tracker.blocked:
+                cv2.putText(vis_grid, 'Ruch lub zasloniecie - stan wstrzymany', (12, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.64, (0, 255, 255), 2)
+            cv2.imshow('Wyprostowana plansza 8x8', vis_grid)
+            if cv2.waitKey(1 if use_camera else 20) & 0xFF == 27:
+                return
+            continue
 
-        if cv2.waitKey(20) & 0xFF == 27:
-            break
+        index, seconds = video_position(cap, fps)
+        redraw = True
+        while True:
+            if redraw:
+                if show_raw and raw_fields is None:
+                    _, raw_fields = detect(board)
+                displayed_fields = raw_fields if show_raw else fields
+                view = draw_debug_view(vis_grid, displayed_fields, tracker, show_raw, index, seconds, confirmation)
+                cv2.imshow('Wyprostowana plansza 8x8', view)
+                redraw = False
+            key = cv2.waitKey(0 if paused else 20) & 0xFF
+            if key == 27:
+                return
+            if key in (ord('d'), ord('D')):
+                show_raw = not show_raw
+                redraw = True
+                continue
+            if key == ord(' '):
+                paused = not paused
+            elif key in (ord('n'), ord('N')):
+                paused = True
+                if frame_count <= 0 or index < frame_count - 1:
+                    break
+            elif key in (ord('p'), ord('P')):
+                paused = True
+                if index > 0 and cap.set(cv2.CAP_PROP_POS_FRAMES, index - 1):
+                    tracker.reset()
+                    confirmation = 'Potwierdzanie po cofnieciu'
+                    break
+            elif key in (ord('j'), ord('J'), ord('l'), ord('L')):
+                if fps is None:
+                    print('Skok o 10 s wymaga informacji o FPS nagrania.')
+                else:
+                    direction = -1 if key in (ord('j'), ord('J')) else 1
+                    target = max(0, index + direction * round(10 * fps))
+                    if frame_count > 0:
+                        target = min(target, frame_count - 1)
+                    if target != index and cap.set(cv2.CAP_PROP_POS_FRAMES, target):
+                        tracker.reset()
+                        confirmation = 'Potwierdzanie po skoku'
+                        break
+            if not paused:
+                break
 
-    cap.release()
-    cv2.destroyAllWindows()
+
+def main():
+    parser = argparse.ArgumentParser(description='Detekcja pionkow na planszy warcabowej.')
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--video', default='partia.mp4', help='plik wideo (domyslnie partia.mp4)')
+    source.add_argument('--camera', type=int, nargs='?', const=0, help='indeks kamery (domyslnie 0)')
+    parser.add_argument('--empty-reference', help='pelna klatka z pusta plansza, w ukladzie zrodla')
+    parser.add_argument('--debug', action='store_true', help='skroty i licznik klatek w pliku wideo')
+    args = parser.parse_args()
+
+    use_camera = args.camera is not None
+    if args.debug and use_camera:
+        parser.error('--debug jest dostepny tylko dla nagran wideo')
+    cap = cv2.VideoCapture(args.camera if use_camera else args.video)
+    try:
+        if not cap.isOpened():
+            raise RuntimeError('Nie mozna otworzyc zrodla obrazu.')
+        if not use_camera:
+            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0)
+        run(cap, use_camera, args.empty_reference, debug=args.debug)
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
 
 
 if __name__ == '__main__':

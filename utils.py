@@ -54,10 +54,22 @@ def save_calibration(camera_matrix, dist_coeffs, homography, corners, output_pat
     )
 
 
-def preprocess_frame(frame, camera_matrix=None, dist_coeffs=None):
-    if camera_matrix is not None and dist_coeffs is not None:
+def create_undistort_maps(frame_shape, camera_matrix, dist_coeffs):
+    if not np.any(dist_coeffs):
+        return None
+
+    h, w = frame_shape[:2]
+    return cv2.initUndistortRectifyMap(
+        camera_matrix, dist_coeffs, None, camera_matrix, (w, h), cv2.CV_16SC2
+    )
+
+
+def preprocess_frame(frame, camera_matrix=None, dist_coeffs=None, *, undistort_maps=None):
+    if undistort_maps is not None:
+        frame = cv2.remap(frame, *undistort_maps, interpolation=cv2.INTER_LINEAR)
+    elif camera_matrix is not None and dist_coeffs is not None and np.any(dist_coeffs):
         frame = cv2.undistort(frame, camera_matrix, dist_coeffs)
-    return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return frame
 
 
 def order_corners(pts):
@@ -265,14 +277,21 @@ def normalize_board_illumination(board_8x8, active_parity=1):
 
     illum_map = cv2.resize(grid, (w, h), interpolation=cv2.INTER_CUBIC)
     target_bgr = np.mean(grid[known], axis=0)
-    normalized = board_8x8.astype(np.float32) * (target_bgr / np.maximum(illum_map, 25.0))
-    return np.clip(normalized, 0, 255).astype(np.uint8)
+    # Reuse the full-size buffer for the gain and then the normalized pixels.
+    np.maximum(illum_map, 25.0, out=illum_map)
+    np.divide(target_bgr, illum_map, out=illum_map)
+    np.multiply(board_8x8, illum_map, out=illum_map, dtype=np.float32)
+    return np.clip(illum_map, 0, 255, out=illum_map).astype(np.uint8)
 
 
 def warp_and_split_board(frame, H, board_size=BOARD_SIZE, active_parity=1):
     raw_board = cv2.warpPerspective(frame, H, (board_size, board_size))
     board_8x8 = normalize_board_illumination(raw_board, active_parity=active_parity)
-    cell_size = board_size // 8
+    return board_8x8, split_board(board_8x8, active_parity=active_parity)
+
+
+def split_board(board_8x8, active_parity=1):
+    cell_size = board_8x8.shape[0] // 8
     fields = {}
 
     for r in range(8):
@@ -291,7 +310,7 @@ def warp_and_split_board(frame, H, board_size=BOARD_SIZE, active_parity=1):
                 'center': (cell_size // 2, cell_size // 2)
             }
 
-    return board_8x8, fields
+    return fields
 
 
 def calibrate_piece_colors(ref_frame, H, active_parity=1, board_size=BOARD_SIZE):
@@ -376,11 +395,31 @@ def load_piece_detector(model_path='best.pt'):
     return None
 
 
-def _detect_brown_piece(roi, color_ref=None, margin=6):
+def classify_piece_shape(roi, center, is_light, interior=None):
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F))
+    h, w = gray.shape
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.hypot(xx - center[0], yy - center[1])
+    core, ring_start, ring_end = (0.13, 0.22, 0.33) if is_light else (0.12, 0.18, 0.32)
+    core_mask = dist <= core * w
+    ring_mask = (dist >= ring_start * w) & (dist <= ring_end * w)
+    if interior is not None:
+        # A regular pawn also has a strong edge where it meets the board.
+        core_mask &= interior
+        ring_mask &= interior
+    is_king = (
+        np.any(core_mask) and np.any(ring_mask)
+        and np.mean(lap[core_mask]) < 1.8 and np.mean(lap[ring_mask]) > 10.0
+    )
+    if is_light:
+        return WHITE_KING if is_king else WHITE_PAWN
+    return BLACK_KING if is_king else BLACK_PAWN
+
+
+def _detect_brown_piece(roi, bgr, val, color_ref=None, margin=6):
     h, w = roi.shape[:2]
-    bgr = roi.astype(np.float32)
     b, g, r = bgr[:, :, 0], bgr[:, :, 1], bgr[:, :, 2]
-    val = np.max(bgr, axis=2)
 
     min_score = 18.0
     max_val = 128.0
@@ -430,22 +469,13 @@ def _detect_brown_piece(roi, color_ref=None, margin=6):
     if best_center is None:
         return None
 
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F))
-    yy, xx = np.mgrid[:h, :w]
-    dist = np.hypot(xx - best_center[0], yy - best_center[1])
-    core_lap = float(np.mean(lap[dist <= 0.13 * w]))
-    ring_lap = float(np.mean(lap[(dist >= 0.22 * w) & (dist <= 0.33 * w)]))
-    is_king = (core_lap < 1.8 and ring_lap > 10.0)
-
-    return (WHITE_KING if is_king else WHITE_PAWN), best_conf, best_center
+    return classify_piece_shape(roi, best_center, is_light=True), best_conf, best_center
 
 
-def _detect_black_piece(roi, color_ref=None, margin=8):
+def _detect_black_piece(roi, bgr, val, color_ref=None, margin=8):
     h, w = roi.shape[:2]
-    bgr = roi.astype(np.float32)
-    val = np.max(bgr, axis=2)
-    chroma = val - np.min(bgr, axis=2)
+    b, g, r = bgr[:, :, 0], bgr[:, :, 1], bgr[:, :, 2]
+    chroma = val - np.minimum(np.minimum(b, g), r)
 
     if color_ref is not None:
         empty_val = color_ref['empty_val']
@@ -498,23 +528,19 @@ def _detect_black_piece(roi, color_ref=None, margin=8):
     if best_center is None:
         return None
 
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F))
-    dist = np.hypot(xx - best_center[0], yy - best_center[1])
-    core_lap = float(np.mean(lap[dist <= 0.12 * w]))
-    ring_lap = float(np.mean(lap[(dist >= 0.18 * w) & (dist <= 0.32 * w)]))
-    is_king = (core_lap < 1.8 and ring_lap > 10.0)
-
     conf = min(0.99, 0.72 + best_area / 10000.0)
-    return (BLACK_KING if is_king else BLACK_PAWN), conf, best_center
+    return classify_piece_shape(roi, best_center, is_light=False), conf, best_center
 
 
 def _classify_field_classic(roi, color_ref=None):
-    brown_res = _detect_brown_piece(roi, color_ref=color_ref)
+    bgr = roi.astype(np.float32)
+    b, g, r = bgr[:, :, 0], bgr[:, :, 1], bgr[:, :, 2]
+    val = np.maximum(np.maximum(b, g), r)
+    brown_res = _detect_brown_piece(roi, bgr, val, color_ref=color_ref)
     if brown_res is not None:
         return brown_res
 
-    black_res = _detect_black_piece(roi, color_ref=color_ref)
+    black_res = _detect_black_piece(roi, bgr, val, color_ref=color_ref)
     if black_res is not None:
         return black_res
 
@@ -592,13 +618,22 @@ class BoardStateSmoother:
         self.max_black = max_black
 
     def update(self, board_state, fields):
-        self.history.append(board_state.copy())
+        self.history.append({
+            name: (label, fields[name]['conf'], fields[name]['center'])
+            for name, label in board_state.items()
+        })
         stable_state = {}
         for name in board_state:
-            votes = Counter(frame_state[name] for frame_state in self.history)
+            votes = Counter(frame_state[name][0] for frame_state in self.history)
             winner = votes.most_common(1)[0][0]
+            _, conf, center = next(
+                frame_state[name] for frame_state in reversed(self.history)
+                if frame_state[name][0] == winner
+            )
             stable_state[name] = winner
             fields[name]['piece'] = winner
+            fields[name]['conf'] = conf
+            fields[name]['center'] = center
         return enforce_piece_count_limit(stable_state, fields, max_white=self.max_white, max_black=self.max_black)
 
 
