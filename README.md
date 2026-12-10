@@ -41,3 +41,11 @@ Projekt systemu wizyjnego do automatycznego odtwarzania przebiegu partii warcab�
 - Przykładowe nagranie bez pustej klatki — `python main.py`. Ten tryb używa dotychczasowej klasyfikacji pól.
 
 Podczas ruchu lub dużego zasłonięcia program pokazuje ostatni zatwierdzony stan. Aktualizuje go po trzech zgodnych odczytach na spokojnym obrazie. Wciśnij **Esc**, aby zakończyć podgląd.
+
+### Tryb debugowania nagrania
+
+Uruchom `python main.py --debug` dla przykładowego nagrania albo `python main.py --video inne.mp4 --debug` dla innego pliku.
+
+W oknie podglądu nagrania użyj **Spacji**, aby wstrzymać lub wznowić odtwarzanie. **N** przesuwa o jedną klatkę do przodu, a **P** o jedną do tyłu. Oba klawisze pozostawiają nagranie na pauzie. **J** cofa o 10 sekund, a **L** przewija o 10 sekund do przodu. Skok o 10 sekund zachowuje tryb pauzy. Cofnięcie o klatkę i skoki o 10 sekund rozpoczynają potwierdzanie stanu planszy od nowa.
+
+Na widoku planszy widać numer klatki liczony od 1 i czas od początku nagrania. Skróty odtwarzania dotyczą plików wideo.

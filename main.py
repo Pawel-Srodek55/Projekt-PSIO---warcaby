@@ -10,6 +10,15 @@ from board_detection import ReferencePieceDetector, StableBoardTracker
 PREVIEW_WINDOW = 'Automatyczna detekcja siatki'
 
 
+def video_position(cap, fps):
+    index = max(0, int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1)
+    milliseconds = cap.get(cv2.CAP_PROP_POS_MSEC)
+    seconds = milliseconds / 1000 if np.isfinite(milliseconds) and milliseconds > 0 else None
+    if seconds is None and fps:
+        seconds = index / fps
+    return index, seconds
+
+
 def median_reference(cap, first_frame, undistort_maps):
     frames = [utils.preprocess_frame(first_frame, undistort_maps=undistort_maps)]
     for idx in range(1, 30):
@@ -39,7 +48,7 @@ def capture_empty_reference(cap, first_frame, undistort_maps):
             raise RuntimeError('Nie mozna odczytac klatki z kamery.')
 
 
-def run(cap, use_camera, reference_path):
+def run(cap, use_camera, reference_path, *, debug=False):
     ok, raw = cap.read()
     if not ok:
         raise RuntimeError('Brak klatek w zrodle obrazu.')
@@ -80,8 +89,13 @@ def run(cap, use_camera, reference_path):
 
     H_inv = np.linalg.inv(H)
     tracker = StableBoardTracker(initial_board)
+    paused = False
     if not use_camera:
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    if debug:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = fps if np.isfinite(fps) and fps > 0 else None
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     while True:
         ok, raw_frame = cap.read()
@@ -126,11 +140,56 @@ def run(cap, use_camera, reference_path):
             cv2.putText(vis_grid, 'Ruch lub zasloniecie - stan wstrzymany', (12, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.64, (0, 255, 255), 2)
 
+        if debug:
+            index, seconds = video_position(cap, fps)
+            if seconds is None:
+                time_display = '--:--.---'
+            else:
+                total_ms = round(seconds * 1000)
+                minutes, remainder = divmod(total_ms, 60_000)
+                whole_seconds, milliseconds = divmod(remainder, 1000)
+                time_display = f'{minutes:02d}:{whole_seconds:02d}.{milliseconds:03d}'
+            height = vis_grid.shape[0]
+            vis_grid = cv2.copyMakeBorder(vis_grid, 0, 38, 0, 0, cv2.BORDER_CONSTANT)
+            cv2.putText(vis_grid, f'Klatka {index + 1}  |  {time_display}', (12, height + 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.64, (255, 255, 255), 2)
+
         cv2.imshow(PREVIEW_WINDOW, preview_small)
         cv2.imshow('Wyprostowana plansza 8x8', vis_grid)
 
-        if cv2.waitKey(1 if use_camera else 20) & 0xFF == 27:
-            break
+        if not debug:
+            if cv2.waitKey(1 if use_camera else 20) & 0xFF == 27:
+                return
+            continue
+
+        while True:
+            key = cv2.waitKey(0 if paused else 20) & 0xFF
+            if key == 27:
+                return
+            if key == ord(' '):
+                paused = not paused
+            elif key in (ord('n'), ord('N')):
+                paused = True
+                if frame_count <= 0 or index < frame_count - 1:
+                    break
+            elif key in (ord('p'), ord('P')):
+                paused = True
+                if index > 0 and cap.set(cv2.CAP_PROP_POS_FRAMES, index - 1):
+                    tracker = StableBoardTracker(initial_board)
+                    break
+            elif key in (ord('j'), ord('J'), ord('l'), ord('L')):
+                if fps is None:
+                    print('Skok o 10 s wymaga informacji o FPS nagrania.')
+                else:
+                    direction = -1 if key in (ord('j'), ord('J')) else 1
+                    target = max(0, index + direction * round(10 * fps))
+                    if frame_count > 0:
+                        target = min(target, frame_count - 1)
+                    if target != index and cap.set(cv2.CAP_PROP_POS_FRAMES, target):
+                        tracker = StableBoardTracker(initial_board)
+                        break
+            if not paused:
+                break
 
 
 def main():
@@ -139,14 +198,17 @@ def main():
     source.add_argument('--video', default='partia.mp4', help='plik wideo (domyslnie partia.mp4)')
     source.add_argument('--camera', type=int, nargs='?', const=0, help='indeks kamery (domyslnie 0)')
     parser.add_argument('--empty-reference', help='pelna klatka z pusta plansza, w ukladzie zrodla')
+    parser.add_argument('--debug', action='store_true', help='skroty i licznik klatek w pliku wideo')
     args = parser.parse_args()
 
     use_camera = args.camera is not None
+    if args.debug and use_camera:
+        parser.error('--debug jest dostepny tylko dla nagran wideo')
     cap = cv2.VideoCapture(args.camera if use_camera else args.video)
     try:
         if not cap.isOpened():
             raise RuntimeError('Nie mozna otworzyc zrodla obrazu.')
-        run(cap, use_camera, args.empty_reference)
+        run(cap, use_camera, args.empty_reference, debug=args.debug)
     finally:
         cap.release()
         cv2.destroyAllWindows()
