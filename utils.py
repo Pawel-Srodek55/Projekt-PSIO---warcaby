@@ -69,7 +69,7 @@ def preprocess_frame(frame, camera_matrix=None, dist_coeffs=None, *, undistort_m
         frame = cv2.remap(frame, *undistort_maps, interpolation=cv2.INTER_LINEAR)
     elif camera_matrix is not None and dist_coeffs is not None and np.any(dist_coeffs):
         frame = cv2.undistort(frame, camera_matrix, dist_coeffs)
-    return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return frame
 
 
 def order_corners(pts):

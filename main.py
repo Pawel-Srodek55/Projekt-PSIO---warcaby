@@ -19,6 +19,39 @@ def video_position(cap, fps):
     return index, seconds
 
 
+def draw_debug_view(grid, fields, tracker, show_raw, index, seconds, confirmation):
+    height = grid.shape[0]
+    view = cv2.copyMakeBorder(grid, 0, 68, 0, 0, cv2.BORDER_CONSTANT)
+    if fields is not None:
+        utils.draw_detected_pieces(view, fields)
+
+    time_display = '--:--.---'
+    if seconds is not None:
+        minutes, remainder = divmod(round(seconds * 1000), 60_000)
+        whole_seconds, milliseconds = divmod(remainder, 1000)
+        time_display = f'{minutes:02d}:{whole_seconds:02d}.{milliseconds:03d}'
+
+    mode = 'Surowa detekcja' if show_raw else 'Stan zatwierdzony'
+    if not show_raw and fields is None:
+        mode = 'Brak zatwierdzonego stanu'
+    reasons = {'motion': 'Ruch', 'occlusion': 'Zasloniecie siatki',
+               'visibility': 'Slaba widocznosc siatki'}
+    if tracker.blocked:
+        status = reasons[tracker.block_reason] + ' - aktualizacja wstrzymana'
+    elif tracker.reads >= tracker.required_reads:
+        status = 'Stan potwierdzony'
+    elif tracker.unstable:
+        status = 'Niestabilny wynik'
+    else:
+        status = confirmation if tracker.state is None else 'Potwierdzanie nowego stanu'
+    progress = min(tracker.reads, tracker.required_reads)
+    cv2.putText(view, f'Klatka {index + 1}  |  {time_display}  |  {mode}  |  D: widok',
+                (12, height + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 1)
+    cv2.putText(view, f'{status}  |  Zgodne odczyty: {progress}/{tracker.required_reads}',
+                (12, height + 51), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 255), 1)
+    return view
+
+
 def median_reference(cap, first_frame, undistort_maps):
     frames = [utils.preprocess_frame(first_frame, undistort_maps=undistort_maps)]
     for idx in range(1, 30):
@@ -88,14 +121,23 @@ def run(cap, use_camera, reference_path, *, debug=False):
             return utils.detect_pieces(board, fields, yolo_model=yolo_model, color_ref=color_ref)
 
     H_inv = np.linalg.inv(H)
-    tracker = StableBoardTracker(initial_board)
+    tracker = StableBoardTracker(initial_board, active_parity=active_parity)
     paused = False
+    show_raw = False
+    raw_fields = None
+    confirmation = 'Potwierdzanie po starcie'
+    detect_for_tracker = detect
     if not use_camera:
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
     if debug:
         fps = cap.get(cv2.CAP_PROP_FPS)
         fps = fps if np.isfinite(fps) and fps > 0 else None
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+        def detect_for_tracker(board):
+            nonlocal raw_fields
+            state, raw_fields = detect(board)
+            return state, raw_fields
 
     while True:
         ok, raw_frame = cap.read()
@@ -105,11 +147,13 @@ def run(cap, use_camera, reference_path, *, debug=False):
             ok, raw_frame = cap.read()
             if not ok:
                 break
-            tracker = StableBoardTracker(initial_board)
+            tracker.reset()
+            confirmation = 'Potwierdzanie po przewinieciu'
 
         frame = utils.preprocess_frame(raw_frame, undistort_maps=undistort_maps)
         board = cv2.warpPerspective(frame, H, board_dimensions)
-        fields = tracker.update(board, detect)
+        raw_fields = None
+        fields = tracker.update(board, detect_for_tracker)
 
         preview = frame.copy()
         for i in range(9):
@@ -134,38 +178,36 @@ def run(cap, use_camera, reference_path, *, debug=False):
                 cv2.putText(vis_grid, name, (x1 + 8, y1 + 22),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
-        if fields is not None:
-            utils.draw_detected_pieces(vis_grid, fields)
-        if tracker.blocked:
-            cv2.putText(vis_grid, 'Ruch lub zasloniecie - stan wstrzymany', (12, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.64, (0, 255, 255), 2)
-
-        if debug:
-            index, seconds = video_position(cap, fps)
-            if seconds is None:
-                time_display = '--:--.---'
-            else:
-                total_ms = round(seconds * 1000)
-                minutes, remainder = divmod(total_ms, 60_000)
-                whole_seconds, milliseconds = divmod(remainder, 1000)
-                time_display = f'{minutes:02d}:{whole_seconds:02d}.{milliseconds:03d}'
-            height = vis_grid.shape[0]
-            vis_grid = cv2.copyMakeBorder(vis_grid, 0, 38, 0, 0, cv2.BORDER_CONSTANT)
-            cv2.putText(vis_grid, f'Klatka {index + 1}  |  {time_display}', (12, height + 26),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.64, (255, 255, 255), 2)
-
         cv2.imshow(PREVIEW_WINDOW, preview_small)
-        cv2.imshow('Wyprostowana plansza 8x8', vis_grid)
 
         if not debug:
+            if fields is not None:
+                utils.draw_detected_pieces(vis_grid, fields)
+            if tracker.blocked:
+                cv2.putText(vis_grid, 'Ruch lub zasloniecie - stan wstrzymany', (12, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.64, (0, 255, 255), 2)
+            cv2.imshow('Wyprostowana plansza 8x8', vis_grid)
             if cv2.waitKey(1 if use_camera else 20) & 0xFF == 27:
                 return
             continue
 
+        index, seconds = video_position(cap, fps)
+        redraw = True
         while True:
+            if redraw:
+                if show_raw and raw_fields is None:
+                    _, raw_fields = detect(board)
+                displayed_fields = raw_fields if show_raw else fields
+                view = draw_debug_view(vis_grid, displayed_fields, tracker, show_raw, index, seconds, confirmation)
+                cv2.imshow('Wyprostowana plansza 8x8', view)
+                redraw = False
             key = cv2.waitKey(0 if paused else 20) & 0xFF
             if key == 27:
                 return
+            if key in (ord('d'), ord('D')):
+                show_raw = not show_raw
+                redraw = True
+                continue
             if key == ord(' '):
                 paused = not paused
             elif key in (ord('n'), ord('N')):
@@ -175,7 +217,8 @@ def run(cap, use_camera, reference_path, *, debug=False):
             elif key in (ord('p'), ord('P')):
                 paused = True
                 if index > 0 and cap.set(cv2.CAP_PROP_POS_FRAMES, index - 1):
-                    tracker = StableBoardTracker(initial_board)
+                    tracker.reset()
+                    confirmation = 'Potwierdzanie po cofnieciu'
                     break
             elif key in (ord('j'), ord('J'), ord('l'), ord('L')):
                 if fps is None:
@@ -186,7 +229,8 @@ def run(cap, use_camera, reference_path, *, debug=False):
                     if frame_count > 0:
                         target = min(target, frame_count - 1)
                     if target != index and cap.set(cv2.CAP_PROP_POS_FRAMES, target):
-                        tracker = StableBoardTracker(initial_board)
+                        tracker.reset()
+                        confirmation = 'Potwierdzanie po skoku'
                         break
             if not paused:
                 break
@@ -208,6 +252,8 @@ def main():
     try:
         if not cap.isOpened():
             raise RuntimeError('Nie mozna otworzyc zrodla obrazu.')
+        if not use_camera:
+            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0)
         run(cap, use_camera, args.empty_reference, debug=args.debug)
     finally:
         cap.release()

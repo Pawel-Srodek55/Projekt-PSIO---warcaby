@@ -86,16 +86,26 @@ class StableBoardTracker:
     """Keep the last confirmed board while a hand covers it or it is moving."""
 
     CELL_SIZE = 32
+    LIGHTING_READS = 12
 
-    def __init__(self, initial_board, required_reads=3):
-        self.reference = self._motion_image(initial_board)
-        self.previous = self.reference
+    def __init__(self, initial_board, required_reads=3, *, active_parity=1):
         self.required_reads = required_reads
+        self.motion_kernel = np.ones((7, 7), dtype=np.uint8)
+        anchor = self._motion_image(initial_board)
+        self._prepare_visibility_samples(anchor, active_parity)
+        self.reset()
+
+    def reset(self):
+        """Forget the current shot without treating its first frame as clear."""
+        self.previous = None
+        self.lighting_reference = self.anchor_tiles
         self.candidate = None
         self.reads = 0
         self.state = None
         self.fields = None
         self.blocked = False
+        self.block_reason = None
+        self.unstable = False
 
     def _motion_image(self, board):
         size = 8 * self.CELL_SIZE
@@ -103,29 +113,114 @@ class StableBoardTracker:
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         return cv2.GaussianBlur(gray, (3, 3), 0).astype(np.int16)
 
-    def _has_large_change(self, image, reference, min_area):
-        delta = image - reference
-        mask = (np.abs(delta - np.median(delta)) > 18).astype(np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8))
+    def _prepare_visibility_samples(self, anchor, active_parity):
+        size = self.CELL_SIZE
+        rows, cols = np.indices((8, 8))
+        light_rows, light_cols = np.where((rows + cols) % 2 != active_parity)
+        interior = np.arange(5, size - 5, 2)
+        self.light_samples = (
+            light_rows[:, None, None] * size + interior[None, :, None],
+            light_cols[:, None, None] * size + interior[None, None, :],
+        )
+        self.anchor_tiles = anchor[self.light_samples]
+        self.anchor_levels = np.maximum(np.median(self.anchor_tiles, axis=(1, 2)), 1)
+
+        # Probe both sides of each boundary near its ends, away from pieces.
+        along = np.r_[5:13, size - 12:size - 4]
+        light_edges, dark_edges, owners = [], [], []
+        for tile, (row, col) in enumerate(zip(light_rows, light_cols)):
+            y, x = row * size, col * size
+            for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                if not (0 <= row + dy < 8 and 0 <= col + dx < 8):
+                    continue
+                inset = 3 if dy < 0 or dx < 0 else size - 4
+                if dy:
+                    ys = np.full_like(along, y + inset)
+                    light_edges.append((ys, x + along))
+                    dark_edges.append((ys + dy * 7, x + along))
+                else:
+                    xs = np.full_like(along, x + inset)
+                    light_edges.append((y + along, xs))
+                    dark_edges.append((y + along, xs + dx * 7))
+                owners.append(tile)
+        self.light_edges = tuple(np.asarray(light_edges).transpose(1, 0, 2))
+        self.dark_edges = tuple(np.asarray(dark_edges).transpose(1, 0, 2))
+        self.edge_owners = np.asarray(owners)
+        contrast = anchor[self.light_edges] - anchor[self.dark_edges]
+        reliable = (contrast >= 12) & (anchor[self.light_edges] < 242)
+        self.edge_samples = reliable
+        self.edge_counts = reliable.sum(axis=1)
+        self.edge_min_contrast = np.maximum(4, contrast * 0.23)
+
+    def _has_motion(self, image, previous):
+        # Estimate a global gain and offset from the same structural samples.
+        light = np.median(image[self.light_edges])
+        dark = np.median(image[self.dark_edges])
+        prev_light = np.median(previous[self.light_edges])
+        prev_dark = np.median(previous[self.dark_edges])
+        prev_contrast = prev_light - prev_dark
+        gain = np.clip((light - dark) / prev_contrast, 0.25, 4) if prev_contrast >= 12 else 1
+        delta = image - light - gain * (previous - prev_light)
+        mask = (np.abs(delta) > 18).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.motion_kernel)
         _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
-        return np.any(stats[1:, cv2.CC_STAT_AREA] >= min_area * self.CELL_SIZE**2)
+        return np.any(stats[1:, cv2.CC_STAT_AREA] >= 0.65 * self.CELL_SIZE**2)
+
+    def _changed_tiles(self, tiles, reference):
+        levels = np.median(tiles, axis=(1, 2), keepdims=True)
+        baseline = np.median(reference, axis=(1, 2), keepdims=True)
+        gain = np.clip(levels / np.maximum(baseline, 1), 0.25, 4)
+        variation = np.abs((tiles - levels) - gain * (reference - baseline))
+        usable = (reference < 242) & (tiles < 242)
+        return np.mean(usable & (variation > 22), axis=(1, 2)) >= 0.24
+
+    def _visibility(self, image, tiles):
+        contrast = image[self.light_edges] - image[self.dark_edges]
+        preserved = (self.edge_samples & (contrast >= self.edge_min_contrast)).sum(axis=1)
+        lost = (self.edge_counts >= 6) & (preserved < self.edge_counts * 0.5)
+        lost_by_tile = np.bincount(self.edge_owners[lost], minlength=len(tiles))
+
+        changed_from_anchor = self._changed_tiles(tiles, self.anchor_tiles)
+        unfamiliar = changed_from_anchor & self._changed_tiles(tiles, self.lighting_reference)
+        hidden_tiles = (lost_by_tile >= 2) | ((lost_by_tile > 0) & unfamiliar)
+        obscured = np.count_nonzero(hidden_tiles) >= 2 or np.any(lost_by_tile >= 3)
+
+        # Only learn lighting when the anchor still corroborates the grid and
+        # no local patch has lost too much information to shadow or clipping.
+        levels = np.median(tiles, axis=(1, 2))
+        relative = levels / self.anchor_levels
+        dark_patch = (levels < 24) | (relative < np.median(relative) * 0.55)
+        safe_to_adapt = not (
+            np.any(lost) or np.any(changed_from_anchor) or np.any(dark_patch) or np.any(levels > 235)
+        )
+        poor_lighting = np.any((lost_by_tile > 0) & (dark_patch | (levels > 235)))
+        return obscured, safe_to_adapt, poor_lighting
 
     def update(self, board, detect):
         image = self._motion_image(board)
-        self.blocked = (
-            self._has_large_change(image, self.previous, min_area=0.65)
-            or self._has_large_change(image, self.reference, min_area=1.6)
-        )
+        tiles = image[self.light_samples]
+        obscured, safe_to_adapt, poor_lighting = self._visibility(image, tiles)
+        self.block_reason = None
+        if obscured:
+            self.block_reason = 'visibility' if poor_lighting else 'occlusion'
+        elif self.previous is not None and self._has_motion(image, self.previous):
+            self.block_reason = 'motion'
+        self.blocked = self.block_reason is not None
         self.previous = image
         if self.blocked:
             self.candidate = None
             self.reads = 0
+            self.unstable = False
             return self.fields
 
         state, fields = detect(board)
+        if state != self.candidate and 0 < self.reads < self.required_reads:
+            self.unstable = True
         self.reads = self.reads + 1 if state == self.candidate else 1
         self.candidate = state
         if self.reads >= self.required_reads:
             self.state, self.fields = state, fields
-            self.reference = image
+            self.unstable = False
+            if safe_to_adapt and self.reads >= self.LIGHTING_READS:
+                self.lighting_reference = tiles
         return self.fields
