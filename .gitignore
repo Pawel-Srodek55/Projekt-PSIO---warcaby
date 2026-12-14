@@ -1,0 +1,8 @@
+partia.mp4
+calibration.npz
+best.pt
+.idea/
+venv/
+.venv/
+__pycache__/
+/pusta.png
