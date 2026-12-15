@@ -637,9 +637,20 @@ class BoardStateSmoother:
         return enforce_piece_count_limit(stable_state, fields, max_white=self.max_white, max_black=self.max_black)
 
 
-def draw_detected_pieces(vis_grid, fields):
+def draw_detected_pieces(vis_grid, fields, logical_state=None):
+    """Draw detections, preferring the rules engine's king identity.
+
+    This is only a display correction.  The game state itself is normalised
+    and validated independently by the rules engine.
+    """
+    logical_state = logical_state or {}
     for name, info in fields.items():
         piece = info.get('piece', EMPTY)
+        logical_piece = logical_state.get(name, EMPTY)
+        if logical_piece == WHITE_KING and piece in (WHITE_PAWN, WHITE_KING):
+            piece = WHITE_KING
+        elif logical_piece == BLACK_KING and piece in (BLACK_PAWN, BLACK_KING):
+            piece = BLACK_KING
         if piece == EMPTY:
             continue
         x1, y1, x2, y2 = info['bbox']
@@ -656,3 +667,619 @@ def draw_detected_pieces(vis_grid, fields):
         cv2.putText(vis_grid, tag, (cx - 14, cy + 5),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 2)
     return vis_grid
+
+
+# -----------------------------------------------------------------------------
+# ETAP 3. Rekonstrukcja przebiegu partii warcabów
+# Zasady: warcaby angielskie na planszy 8x8 (12 pionków na stronę).
+# Pionki poruszają się i biją do przodu, damki o jedno pole po przekątnej
+# w obu kierunkach. Bicie jest opcjonalne; pojedynczy skok może zakończyć ruch.
+# Kolejne skoki są łączone w bicie wielokrotne, jeśli gracz je wykona.
+# Po dojściu pionka do ostatniego rzędu następuje promocja.
+# -----------------------------------------------------------------------------
+
+
+def square_to_coords(square):
+    """Convert notation (for example 'c3') to (row, column), top-left origin."""
+    if not isinstance(square, str) or len(square) != 2:
+        raise ValueError(f"Nieprawidlowe pole: {square!r}")
+    file_name, rank_name = square[0].lower(), square[1]
+    if file_name < 'a' or file_name > 'h' or rank_name < '1' or rank_name > '8':
+        raise ValueError(f"Nieprawidlowe pole: {square!r}")
+    return 8 - int(rank_name), ord(file_name) - ord('a')
+
+
+def coords_to_square(row, col):
+    """Convert (row, column), top-left origin, to notation (for example 'c3')."""
+    if not (0 <= row < 8 and 0 <= col < 8):
+        raise ValueError(f"Wspolrzedne poza plansza: {(row, col)}")
+    return f"{chr(ord('a') + col)}{8 - row}"
+
+
+def _piece_side(piece):
+    if piece in WHITE_PIECES:
+        return 'white'
+    if piece in BLACK_PIECES:
+        return 'black'
+    return None
+
+
+def _opposite_side(side):
+    return 'black' if side == 'white' else 'white'
+
+
+def _promotion_row(side):
+    return 0 if side == 'white' else 7
+
+
+def _king_for_side(side):
+    return WHITE_KING if side == 'white' else BLACK_KING
+
+
+def _normalise_board_state(board_state):
+    """Return a logical 64-square position and apply mandatory promotion.
+
+    Crown detection is deliberately not used here.  In this project a man is
+    promoted by its destination square: a white man reaching rank 8 (row 0),
+    or a black man reaching rank 1 (row 7), becomes a king automatically.
+    This also corrects a camera classification that still calls the crowned
+    piece a pawn.
+    """
+    state = {f'{chr(ord("a") + col)}{8 - row}': board_state.get(
+        f'{chr(ord("a") + col)}{8 - row}', EMPTY
+    ) for row in range(8) for col in range(8)}
+
+    for square, piece in state.items():
+        row, _ = square_to_coords(square)
+        if piece == WHITE_PAWN and row == _promotion_row('white'):
+            state[square] = WHITE_KING
+        elif piece == BLACK_PAWN and row == _promotion_row('black'):
+            state[square] = BLACK_KING
+    return state
+
+
+def _preserve_known_king_identity(observed_state, reference_state):
+    """Keep a logically crowned piece a king if vision calls it a pawn.
+
+    Once the rules engine has crowned a checker, its identity is permanent.
+    The camera may fail to see the crown after it moves away from the back row;
+    in that case the trusted logical state wins over the visual shape label.
+    """
+    state = _normalise_board_state(observed_state)
+    if reference_state is None:
+        return state
+
+    for square, known_piece in reference_state.items():
+        if known_piece == WHITE_KING and state[square] == WHITE_PAWN:
+            state[square] = WHITE_KING
+        elif known_piece == BLACK_KING and state[square] == BLACK_PAWN:
+            state[square] = BLACK_KING
+    return state
+
+
+def _same_board_state(first, second):
+    return all(first.get(square, EMPTY) == second.get(square, EMPTY)
+               for square in first.keys() | second.keys())
+
+
+def _capture_moves_for_piece(board_state, start_square, piece):
+    """Generate capture routes for men and flying kings.
+
+    Men capture one opposing piece by jumping over it in any diagonal
+    direction (forward or backward). Kings are flying kings: they may cross
+    any number of empty squares, capture the first opposing piece on a
+    diagonal, and land on any empty square beyond it.
+
+    Captures remain optional in this project's rule variant. Each jump is
+    recorded as a possible stopping point, while longer continuations are
+    explored as one multi-capture move.
+    """
+    side = _piece_side(piece)
+    start_row, start_col = square_to_coords(start_square)
+    results = []
+    diagonal_directions = ((-1, -1), (-1, 1), (1, -1), (1, 1))
+
+    def add_capture_step(current_state, row, col, current_piece,
+                         landing_row, landing_col, captured_square,
+                         path, captured, states_after, promoted):
+        """Apply one capture and return the data needed for recursion."""
+        current_square = coords_to_square(row, col)
+        landing_square = coords_to_square(landing_row, landing_col)
+        next_state = current_state.copy()
+        next_state[current_square] = EMPTY
+        next_state[captured_square] = EMPTY
+
+        # A man reaching either far edge by a capture is crowned. This keeps
+        # the ordinary forward promotion row, and additionally supports the
+        # requested backward-capture promotion: white to rank 1, black to 8.
+        capture_promotion = (
+            current_piece in (WHITE_PAWN, BLACK_PAWN)
+            and landing_row in (0, 7)
+        )
+        next_piece = _king_for_side(side) if capture_promotion else current_piece
+        next_state[landing_square] = next_piece
+
+        next_path = path + [landing_square]
+        next_captured = captured + [captured_square]
+        next_states = states_after + [next_state]
+        next_promoted = promoted or capture_promotion
+
+        results.append({
+            'side': side,
+            'from': start_square,
+            'to': landing_square,
+            'path': next_path,
+            'captured': next_captured,
+            'promotion': next_promoted,
+            'states_after': next_states,
+        })
+
+        # If a man is crowned during a capture, it immediately continues as a
+        # flying king. Captured pieces have already been removed from the
+        # intermediate state, so they cannot be captured twice.
+        explore(next_state, landing_row, landing_col, next_piece,
+                next_path, next_captured, next_states, next_promoted)
+
+    def explore(current_state, row, col, current_piece, path, captured,
+                states_after, promoted):
+        if current_piece in (WHITE_PAWN, BLACK_PAWN):
+            # Men capture both forward and backward.
+            for dr, dc in diagonal_directions:
+                middle_row, middle_col = row + dr, col + dc
+                landing_row, landing_col = row + 2 * dr, col + 2 * dc
+                if not (0 <= middle_row < 8 and 0 <= middle_col < 8
+                        and 0 <= landing_row < 8 and 0 <= landing_col < 8):
+                    continue
+
+                middle_square = coords_to_square(middle_row, middle_col)
+                landing_square = coords_to_square(landing_row, landing_col)
+                middle_piece = current_state.get(middle_square, EMPTY)
+                if (_piece_side(middle_piece) != _opposite_side(side)
+                        or current_state.get(landing_square, EMPTY) != EMPTY):
+                    continue
+
+                add_capture_step(
+                    current_state, row, col, current_piece,
+                    landing_row, landing_col, middle_square,
+                    path, captured, states_after, promoted,
+                )
+            return
+
+        # Flying king: scan each diagonal until the first occupied square.
+        # If it is an opponent, every empty square beyond it is a valid
+        # landing square; a second occupied square blocks the ray.
+        for dr, dc in diagonal_directions:
+            scan_row, scan_col = row + dr, col + dc
+            while 0 <= scan_row < 8 and 0 <= scan_col < 8:
+                scanned_square = coords_to_square(scan_row, scan_col)
+                scanned_piece = current_state.get(scanned_square, EMPTY)
+                if scanned_piece == EMPTY:
+                    scan_row += dr
+                    scan_col += dc
+                    continue
+
+                if _piece_side(scanned_piece) != _opposite_side(side):
+                    break
+
+                landing_row, landing_col = scan_row + dr, scan_col + dc
+                while 0 <= landing_row < 8 and 0 <= landing_col < 8:
+                    landing_square = coords_to_square(landing_row, landing_col)
+                    if current_state.get(landing_square, EMPTY) != EMPTY:
+                        break
+                    add_capture_step(
+                        current_state, row, col, current_piece,
+                        landing_row, landing_col, scanned_square,
+                        path, captured, states_after, promoted,
+                    )
+                    landing_row += dr
+                    landing_col += dc
+                break
+
+    explore(board_state.copy(), start_row, start_col, piece,
+            [start_square], [], [], False)
+    return results
+
+
+def generate_legal_moves(board_state, side_to_move=None):
+    """Generate ordinary moves and captures for the selected side(s).
+
+    Rules implemented for this 8x8 variant:
+    - men move one diagonal square forward;
+    - men capture one opponent in any diagonal direction;
+    - kings move any distance along a clear diagonal;
+    - flying kings capture the first opponent on a diagonal and may land on
+      any free square beyond it;
+    - captures are optional, and a capture route may end after any jump;
+    - a man reaching its normal promotion edge on a quiet move is crowned;
+      a man reaching either edge by capture is crowned and continues as a king.
+    """
+    state = _normalise_board_state(board_state)
+    sides = (side_to_move,) if side_to_move in ('white', 'black') else ('white', 'black')
+    moves = []
+    diagonal_directions = ((-1, -1), (-1, 1), (1, -1), (1, 1))
+
+    for side in sides:
+        for square, piece in state.items():
+            if _piece_side(piece) == side:
+                moves.extend(_capture_moves_for_piece(state, square, piece))
+
+        # Captures are optional: quiet moves remain available even if a
+        # capture exists elsewhere on the board.
+        forward = -1 if side == 'white' else 1
+        for square, piece in state.items():
+            if _piece_side(piece) != side:
+                continue
+            row, col = square_to_coords(square)
+            if piece in (WHITE_PAWN, BLACK_PAWN):
+                directions = ((forward, -1), (forward, 1))
+                for dr, dc in directions:
+                    target_row, target_col = row + dr, col + dc
+                    if not (0 <= target_row < 8 and 0 <= target_col < 8):
+                        continue
+                    target = coords_to_square(target_row, target_col)
+                    if state[target] != EMPTY:
+                        continue
+
+                    next_state = state.copy()
+                    next_state[square] = EMPTY
+                    promoted = target_row == _promotion_row(side)
+                    next_state[target] = _king_for_side(side) if promoted else piece
+                    moves.append({
+                        'side': side,
+                        'from': square,
+                        'to': target,
+                        'path': [square, target],
+                        'captured': [],
+                        'promotion': promoted,
+                        'states_after': [next_state],
+                    })
+            else:
+                # Flying king quiet moves: all empty squares along each ray.
+                for dr, dc in diagonal_directions:
+                    target_row, target_col = row + dr, col + dc
+                    while 0 <= target_row < 8 and 0 <= target_col < 8:
+                        target = coords_to_square(target_row, target_col)
+                        if state[target] != EMPTY:
+                            break
+                        next_state = state.copy()
+                        next_state[square] = EMPTY
+                        next_state[target] = piece
+                        moves.append({
+                            'side': side,
+                            'from': square,
+                            'to': target,
+                            'path': [square, target],
+                            'captured': [],
+                            'promotion': False,
+                            'states_after': [next_state],
+                        })
+                        target_row += dr
+                        target_col += dc
+    return moves
+
+def _changed_squares(before, after):
+    return [square for square in before
+            if before.get(square, EMPTY) != after.get(square, EMPTY)]
+
+
+def format_move(move):
+    """Create a readable move description in Polish."""
+    separator = ' x ' if move['captured'] else ' -> '
+    route = separator.join(move['path'])
+    details = []
+    if len(move['captured']) > 1:
+        details.append(f"bicie wielokrotne: {len(move['captured'])}")
+    elif move['captured']:
+        details.append('bicie')
+    if move['promotion']:
+        details.append('promocja na damke')
+    suffix = f" ({', '.join(details)})" if details else ''
+    return f"{route}{suffix}"
+
+
+class GameReconstructor:
+    """Reconstruct consecutive turns from confirmed board states."""
+
+    # One or two isolated wrong squares can occur when a piece is briefly
+    # missed by the visual detector.  Such squares may be corrected only when
+    # they are outside the squares changed by the candidate move.  A wrong
+    # source, landing or captured square is never silently corrected.
+    MAX_UNRELATED_DETECTION_ERRORS = 1
+
+    def __init__(self, *, wait_for_start_position=False):
+        self.initial_wait_for_start_position = wait_for_start_position
+        self.wait_for_start_position = wait_for_start_position
+        self.history = []
+        self.unresolved = []
+        self.previous_state = None
+        self.side_to_move = None
+        self.pending = []
+        self.last_unrecognized_state = None
+
+    def reset(self, *, wait_for_start_position=None):
+        """Start a new recording/seek segment and clear reconstructed moves."""
+        self.history.clear()
+        self.unresolved.clear()
+        self.previous_state = None
+        self.side_to_move = None
+        self.pending = []
+        self.last_unrecognized_state = None
+        self.wait_for_start_position = (
+            self.initial_wait_for_start_position
+            if wait_for_start_position is None else wait_for_start_position
+        )
+
+    def _ready_to_start(self, state):
+        if not self.wait_for_start_position:
+            return True
+        white_count = sum(piece in WHITE_PIECES for piece in state.values())
+        black_count = sum(piece in BLACK_PIECES for piece in state.values())
+        # When an empty-board reference is used, do not mistake the empty board
+        # or a partially arranged setup for the initial position of the game.
+        return white_count >= 8 and black_count >= 8
+
+    def _allowed_sides(self):
+        if self.side_to_move in ('white', 'black'):
+            return (self.side_to_move,)
+        return ('white', 'black')
+
+    def _match_expected_state(self, expected_state, observed_state):
+        """Match a move state, applying known promotion identity first.
+
+        If a candidate says a crowned king is on a square, a visual 'pawn'
+        label on that same square is treated as the same logical king.  This
+        lets promotion and later king moves work even without crown detection.
+        """
+        observed_state = _preserve_known_king_identity(
+            observed_state, expected_state
+        )
+        mismatches = _changed_squares(expected_state, observed_state)
+        if not mismatches:
+            return True, []
+
+        changed_by_move = set(_changed_squares(self.previous_state, expected_state))
+        unrelated = [square for square in mismatches if square not in changed_by_move]
+        if (len(unrelated) == len(mismatches)
+                and len(unrelated) <= self.MAX_UNRELATED_DETECTION_ERRORS):
+            return True, unrelated
+        return False, []
+
+    def _record_completed_move(self, source_move, expected_state, detection_noise=None):
+        """Append one rule-validated move and advance the trusted position."""
+        detection_noise = list(detection_noise or [])
+        move = source_move.copy()
+        move.pop('states_after', None)
+        move['number'] = len(self.history) + 1
+        move['notation'] = format_move(move)
+        move['type'] = 'move'
+        if detection_noise:
+            move['corrected_detection_squares'] = detection_noise
+        self.history.append(move)
+        # Keep a rules-consistent state instead of the possibly noisy camera read.
+        self.previous_state = expected_state.copy()
+        self.side_to_move = _opposite_side(move['side'])
+        move['message'] = f"Ruch {move['number']}: {move['notation']}"
+        if detection_noise:
+            move['message'] += (
+                f" [odfiltrowano bledna detekcje: {', '.join(detection_noise)}]"
+            )
+        return move
+
+    def _accept_move(self, candidates):
+        completed = [candidate for candidate in candidates
+                     if candidate['progress'] >= len(candidate['move']['states_after'])]
+        if not completed:
+            self.pending = candidates
+            return None
+
+        # Remove duplicate descriptions while preserving generation order.
+        unique = {}
+        for candidate in completed:
+            move = candidate['move']
+            key = (move['side'], tuple(move['path']), tuple(move['captured']), move['promotion'])
+            unique[key] = candidate
+        if len(unique) != 1:
+            event = {
+                'type': 'ambiguous',
+                'changed_squares': _changed_squares(
+                    self.previous_state, completed[0]['observed_state']
+                ),
+                'message': 'Nie mozna jednoznacznie rozpoznac ruchu.',
+            }
+            self._remember_unrecognized(event, completed[0]['observed_state'])
+            return None
+
+        accepted = next(iter(unique.values()))
+        move = self._record_completed_move(
+            accepted['move'], accepted['expected_state'], accepted['noise_squares']
+        )
+        self.pending = []
+        self.last_unrecognized_state = None
+        return move
+
+    def _recover_two_plies(self, observed_state):
+        """Recover two consecutive turns if an intermediate stable board was missed.
+
+        This prevents one flickering/missed frame from permanently desynchronising
+        the turn order.  Recovery is accepted only when exactly one legal pair
+        of moves reaches the observed position (allowing the normal tiny amount
+        of unrelated detector noise).
+        """
+        if self.side_to_move not in ('white', 'black') or self.previous_state is None:
+            return None
+        # A pending first jump may turn out to be a complete single capture
+        # followed by the opponent's move.  In that case recover the exact
+        # two-ply sequence rather than waiting forever for another jump.
+        first_side = self.side_to_move
+        second_side = _opposite_side(first_side)
+        matches = []
+        for first_move in generate_legal_moves(self.previous_state, first_side):
+            after_first = first_move['states_after'][-1]
+            for second_move in generate_legal_moves(after_first, second_side):
+                after_second = second_move['states_after'][-1]
+                matched, noise = self._match_expected_state(after_second, observed_state)
+                if matched:
+                    matches.append((first_move, after_first, second_move, after_second, noise))
+
+        # More than one legal explanation is ambiguous; never guess a score.
+        unique = {}
+        for item in matches:
+            first_move, _, second_move, _, noise = item
+            key = (
+                first_move['side'], tuple(first_move['path']), tuple(first_move['captured']),
+                second_move['side'], tuple(second_move['path']), tuple(second_move['captured']),
+                tuple(noise),
+            )
+            unique[key] = item
+        if len(unique) != 1:
+            return None
+
+        first_move, after_first, second_move, after_second, noise = next(iter(unique.values()))
+        first_record = self._record_completed_move(first_move, after_first)
+        second_record = self._record_completed_move(second_move, after_second, noise)
+        self.pending = []
+        self.last_unrecognized_state = None
+        return {
+            'type': 'recovered',
+            'moves': [first_record, second_record],
+            'message': 'Odzyskano dwa kolejne ruchy po pominiętym stanie planszy.',
+        }
+
+    def _remember_unrecognized(self, event, state):
+        """Remember an anomaly once, without resynchronising to a bad frame."""
+        if self.last_unrecognized_state != state:
+            self.unresolved.append(event)
+            self.last_unrecognized_state = state.copy()
+
+    def update(self, board_state):
+        """Process a confirmed board state and return a move/event or None."""
+        # First promote by destination row, then preserve every king already
+        # established by the rules engine even if the camera misses its crown.
+        state = _preserve_known_king_identity(board_state, self.previous_state)
+        if self.previous_state is None:
+            if self._ready_to_start(state):
+                self.previous_state = state
+            return None
+        if _same_board_state(self.previous_state, state):
+            return None
+
+        if self.pending:
+            matches = []
+            for candidate in self.pending:
+                move = candidate['move']
+                progress = candidate['progress']
+                # More than one jump may have happened between stable reads.
+                for step_index in range(progress, len(move['states_after'])):
+                    expected_state = move['states_after'][step_index]
+                    matched, noise = self._match_expected_state(expected_state, state)
+                    if matched:
+                        matches.append({
+                            'move': move,
+                            'progress': step_index + 1,
+                            'expected_state': expected_state,
+                            'noise_squares': noise,
+                            'observed_state': state,
+                        })
+            if matches:
+                best_noise = min(len(item['noise_squares']) for item in matches)
+                matches = [item for item in matches
+                           if len(item['noise_squares']) == best_noise]
+                completed_matches = [item for item in matches
+                                     if item['progress'] >= len(item['move']['states_after'])]
+                incomplete_matches = [item for item in matches
+                                      if item['progress'] < len(item['move']['states_after'])]
+                if completed_matches and not incomplete_matches:
+                    return self._accept_move(completed_matches)
+                # Keep waiting when this square can be either the end of a
+                # single capture or the first jump of a longer capture.
+                self.pending = matches
+                return None
+
+            # If no further jump was observed, the player may have ended the
+            # capture here and the opponent may already have moved.  Accept
+            # only an unambiguous exact pair of legal moves from the original
+            # trusted position.  Otherwise keep waiting for a cleaner read.
+            recovered = self._recover_two_plies(state)
+            if recovered is not None:
+                return recovered
+            return None
+
+        candidates = []
+        for side in self._allowed_sides():
+            for move in generate_legal_moves(self.previous_state, side):
+                for step_index, expected_state in enumerate(move['states_after']):
+                    matched, noise = self._match_expected_state(expected_state, state)
+                    if matched:
+                        candidates.append({
+                            'move': move,
+                            'progress': step_index + 1,
+                            'expected_state': expected_state,
+                            'noise_squares': noise,
+                            'observed_state': state,
+                        })
+                        break
+
+        if candidates:
+            completed = [item for item in candidates
+                         if item['progress'] >= len(item['move']['states_after'])]
+            incomplete = [item for item in candidates
+                          if item['progress'] < len(item['move']['states_after'])]
+            exact_completed = [item for item in completed if not item['noise_squares']]
+            if completed and incomplete:
+                # The observed board can be either a finished single capture
+                # or an intermediate square in a multi-capture. Defer the
+                # decision until the next stable state disambiguates it,
+                # including when one unrelated square is temporarily noisy.
+                self.pending = candidates
+                return None
+            if exact_completed:
+                return self._accept_move(exact_completed)
+
+            # An incomplete capture is already in progress. Keep its route
+            # rather than interpreting the intermediate square as a new turn.
+            if not completed:
+                return self._accept_move(candidates)
+
+        # Try exact two-ply recovery before accepting a fuzzy one-ply match.
+        # Otherwise the two squares of the opponent's next move could be
+        # mistaken for two unrelated detector errors on the previous move.
+        recovered = self._recover_two_plies(state)
+        if recovered is not None:
+            return recovered
+
+        if candidates:
+            best_noise = min(len(item['noise_squares']) for item in completed)
+            candidates = [item for item in completed
+                          if len(item['noise_squares']) == best_noise]
+            return self._accept_move(candidates)
+
+        event = {
+            'type': 'unrecognized',
+            'changed_squares': _changed_squares(self.previous_state, state),
+            'message': 'Zmiana planszy nie pasuje do legalnego ruchu warcabowego.',
+        }
+        # A bad detection must not become the new reference position: doing so
+        # can reverse the turn, create phantom captures and corrupt all later
+        # moves.  Keep the last rule-consistent state and wait for a better read.
+        self._remember_unrecognized(event, state)
+        return None
+
+    def algebraic_notation(self):
+        """Return the reconstructed game as numbered lines of notation."""
+        return '\n'.join(
+            f"{move['number']}. {move['notation']}" for move in self.history
+        )
+
+
+def save_game_notation(game_history, output_path='partia.txt'):
+    """Save the currently reconstructed moves as a simple text score."""
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(output_dir, exist_ok=True)
+    lines = [
+        f"Ruch {move['number']}: {move['notation']}"
+        for move in game_history
+    ]
+    with open(output_path, 'w', encoding='utf-8') as output_file:
+        output_file.write('\n'.join(lines))
+        if lines:
+            output_file.write('\n')
