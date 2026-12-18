@@ -19,11 +19,11 @@ def video_position(cap, fps):
     return index, seconds
 
 
-def draw_debug_view(grid, fields, tracker, show_raw, index, seconds, confirmation):
+def draw_debug_view(grid, fields, tracker, show_raw, index, seconds, confirmation, logical_state=None):
     height = grid.shape[0]
     view = cv2.copyMakeBorder(grid, 0, 68, 0, 0, cv2.BORDER_CONSTANT)
     if fields is not None:
-        utils.draw_detected_pieces(view, fields)
+        utils.draw_detected_pieces(view, fields, logical_state=logical_state)
 
     time_display = '--:--.---'
     if seconds is not None:
@@ -81,7 +81,7 @@ def capture_empty_reference(cap, first_frame, undistort_maps):
             raise RuntimeError('Nie mozna odczytac klatki z kamery.')
 
 
-def run(cap, use_camera, reference_path, *, debug=False):
+def run(cap, use_camera, reference_path, *, debug=False, moves_output='partia.txt'):
     ok, raw = cap.read()
     if not ok:
         raise RuntimeError('Brak klatek w zrodle obrazu.')
@@ -122,6 +122,9 @@ def run(cap, use_camera, reference_path, *, debug=False):
 
     H_inv = np.linalg.inv(H)
     tracker = StableBoardTracker(initial_board, active_parity=active_parity)
+    reconstructor = utils.GameReconstructor(wait_for_start_position=has_empty_reference)
+    utils.save_game_notation(reconstructor.history, moves_output)
+    print(f'Notacja partii bedzie zapisywana do: {moves_output}')
     paused = False
     show_raw = False
     raw_fields = None
@@ -142,18 +145,33 @@ def run(cap, use_camera, reference_path, *, debug=False):
     while True:
         ok, raw_frame = cap.read()
         if not ok:
-            if use_camera or not cap.set(cv2.CAP_PROP_POS_FRAMES, 0):
-                break
-            ok, raw_frame = cap.read()
-            if not ok:
-                break
-            tracker.reset()
-            confirmation = 'Potwierdzanie po przewinieciu'
+            # End the recording instead of looping back to frame zero.
+            # Resetting the reconstructor here used to erase the moves already
+            # saved in partia.txt when the video reached its end.
+            break
 
         frame = utils.preprocess_frame(raw_frame, undistort_maps=undistort_maps)
         board = cv2.warpPerspective(frame, H, board_dimensions)
         raw_fields = None
         fields = tracker.update(board, detect_for_tracker)
+
+        # Rekonstrukcja jest uruchamiana wyłącznie dla zatwierdzonego stanu.
+        # Surowa detekcja i klatki z zaslonieta plansza nie zmieniaja historii.
+        if (not tracker.blocked and tracker.state is not None
+                and tracker.reads >= tracker.required_reads):
+            game_event = reconstructor.update(tracker.state)
+            if game_event is not None:
+                if game_event['type'] == 'move':
+                    print(game_event['message'])
+                    utils.save_game_notation(reconstructor.history, moves_output)
+                elif game_event['type'] == 'recovered':
+                    print('[REKONSTRUKCJA] ' + game_event['message'])
+                    for recovered_move in game_event['moves']:
+                        print(recovered_move['message'])
+                    utils.save_game_notation(reconstructor.history, moves_output)
+                else:
+                    squares = ', '.join(game_event.get('changed_squares', []))
+                    print(f"[REKONSTRUKCJA] {game_event['message']} Zmienione pola: {squares}")
 
         preview = frame.copy()
         for i in range(9):
@@ -182,7 +200,7 @@ def run(cap, use_camera, reference_path, *, debug=False):
 
         if not debug:
             if fields is not None:
-                utils.draw_detected_pieces(vis_grid, fields)
+                utils.draw_detected_pieces(vis_grid, fields, logical_state=reconstructor.previous_state)
             if tracker.blocked:
                 cv2.putText(vis_grid, 'Ruch lub zasloniecie - stan wstrzymany', (12, 30),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.64, (0, 255, 255), 2)
@@ -198,7 +216,8 @@ def run(cap, use_camera, reference_path, *, debug=False):
                 if show_raw and raw_fields is None:
                     _, raw_fields = detect(board)
                 displayed_fields = raw_fields if show_raw else fields
-                view = draw_debug_view(vis_grid, displayed_fields, tracker, show_raw, index, seconds, confirmation)
+                logical_state = None if show_raw else reconstructor.previous_state
+                view = draw_debug_view(vis_grid, displayed_fields, tracker, show_raw, index, seconds, confirmation, logical_state)
                 cv2.imshow('Wyprostowana plansza 8x8', view)
                 redraw = False
             key = cv2.waitKey(0 if paused else 20) & 0xFF
@@ -218,6 +237,8 @@ def run(cap, use_camera, reference_path, *, debug=False):
                 paused = True
                 if index > 0 and cap.set(cv2.CAP_PROP_POS_FRAMES, index - 1):
                     tracker.reset()
+                    reconstructor.reset(wait_for_start_position=False)
+                    utils.save_game_notation(reconstructor.history, moves_output)
                     confirmation = 'Potwierdzanie po cofnieciu'
                     break
             elif key in (ord('j'), ord('J'), ord('l'), ord('L')):
@@ -230,6 +251,8 @@ def run(cap, use_camera, reference_path, *, debug=False):
                         target = min(target, frame_count - 1)
                     if target != index and cap.set(cv2.CAP_PROP_POS_FRAMES, target):
                         tracker.reset()
+                        reconstructor.reset(wait_for_start_position=False)
+                        utils.save_game_notation(reconstructor.history, moves_output)
                         confirmation = 'Potwierdzanie po skoku'
                         break
             if not paused:
@@ -243,6 +266,7 @@ def main():
     source.add_argument('--camera', type=int, nargs='?', const=0, help='indeks kamery (domyslnie 0)')
     parser.add_argument('--empty-reference', help='pelna klatka z pusta plansza, w ukladzie zrodla')
     parser.add_argument('--debug', action='store_true', help='skroty i licznik klatek w pliku wideo')
+    parser.add_argument('--moves-output', default='partia.txt', help='plik z odtworzona notacja partii')
     args = parser.parse_args()
 
     use_camera = args.camera is not None
@@ -254,7 +278,8 @@ def main():
             raise RuntimeError('Nie mozna otworzyc zrodla obrazu.')
         if not use_camera:
             cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0)
-        run(cap, use_camera, args.empty_reference, debug=args.debug)
+        run(cap, use_camera, args.empty_reference, debug=args.debug,
+            moves_output=args.moves_output)
     finally:
         cap.release()
         cv2.destroyAllWindows()

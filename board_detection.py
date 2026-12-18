@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+from collections import Counter, deque
 
 import utils
 
@@ -88,8 +89,11 @@ class StableBoardTracker:
     CELL_SIZE = 32
     LIGHTING_READS = 12
 
-    def __init__(self, initial_board, required_reads=3, *, active_parity=1):
+    def __init__(self, initial_board, required_reads=3, *, active_parity=1,
+                 smoothing_window=5):
         self.required_reads = required_reads
+        self.smoothing_window = max(3, int(smoothing_window))
+        self.detection_history = deque(maxlen=self.smoothing_window)
         self.motion_kernel = np.ones((7, 7), dtype=np.uint8)
         anchor = self._motion_image(initial_board)
         self._prepare_visibility_samples(anchor, active_parity)
@@ -106,6 +110,39 @@ class StableBoardTracker:
         self.blocked = False
         self.block_reason = None
         self.unstable = False
+        self.detection_history.clear()
+
+    def _smooth_detection(self, state, fields):
+        """Vote per square so one-frame classification flicker is suppressed."""
+        metadata = {
+            name: (
+                float(info.get('conf', 0.0)),
+                tuple(info.get('center', (0, 0))),
+            )
+            for name, info in fields.items()
+        }
+        self.detection_history.append((dict(state), metadata))
+
+        smoothed = {}
+        for name in state:
+            votes = [frame_state.get(name, utils.EMPTY)
+                     for frame_state, _ in self.detection_history]
+            counts = Counter(votes)
+            highest = max(counts.values())
+            tied = {label for label, count in counts.items() if count == highest}
+            # On a tie prefer the newest read. This avoids adding latency when
+            # a real piece has just moved to a different square.
+            winner = next(label for label in reversed(votes) if label in tied)
+            smoothed[name] = winner
+
+            for frame_state, frame_metadata in reversed(self.detection_history):
+                if frame_state.get(name, utils.EMPTY) == winner:
+                    conf, center = frame_metadata[name]
+                    fields[name]['piece'] = winner
+                    fields[name]['conf'] = conf
+                    fields[name]['center'] = center
+                    break
+        return smoothed, fields
 
     def _motion_image(self, board):
         size = 8 * self.CELL_SIZE
@@ -211,9 +248,15 @@ class StableBoardTracker:
             self.candidate = None
             self.reads = 0
             self.unstable = False
+            # Keep recent reliable square classifications.  Clearing this
+            # window on a single motion/occlusion frame made the first noisy
+            # frame after a hand or a blinking piece become the new baseline.
+            # The rolling window naturally replaces old samples after a few
+            # clear frames; an explicit reset/seek still clears it in reset().
             return self.fields
 
         state, fields = detect(board)
+        state, fields = self._smooth_detection(state, fields)
         if state != self.candidate and 0 < self.reads < self.required_reads:
             self.unstable = True
         self.reads = self.reads + 1 if state == self.candidate else 1
