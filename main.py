@@ -81,7 +81,8 @@ def capture_empty_reference(cap, first_frame, undistort_maps):
             raise RuntimeError('Nie mozna odczytac klatki z kamery.')
 
 
-def run(cap, use_camera, reference_path, *, debug=False, moves_output='partia.txt'):
+def run(cap, use_camera, reference_path, *, debug=False, moves_output='partia.txt',
+        analysis_output='analiza_strategiczna.txt', engine_depth=3):
     ok, raw = cap.read()
     if not ok:
         raise RuntimeError('Brak klatek w zrodle obrazu.')
@@ -123,8 +124,11 @@ def run(cap, use_camera, reference_path, *, debug=False, moves_output='partia.tx
     H_inv = np.linalg.inv(H)
     tracker = StableBoardTracker(initial_board, active_parity=active_parity)
     reconstructor = utils.GameReconstructor(wait_for_start_position=has_empty_reference)
+    strategic_analysis = []
     utils.save_game_notation(reconstructor.history, moves_output)
+    utils.save_strategic_analysis(strategic_analysis, analysis_output)
     print(f'Notacja partii bedzie zapisywana do: {moves_output}')
+    print(f'Analiza strategiczna bedzie zapisywana do: {analysis_output}')
     paused = False
     show_raw = False
     raw_fields = None
@@ -145,9 +149,6 @@ def run(cap, use_camera, reference_path, *, debug=False, moves_output='partia.tx
     while True:
         ok, raw_frame = cap.read()
         if not ok:
-            # End the recording instead of looping back to frame zero.
-            # Resetting the reconstructor here used to erase the moves already
-            # saved in partia.txt when the video reached its end.
             break
 
         frame = utils.preprocess_frame(raw_frame, undistort_maps=undistort_maps)
@@ -155,20 +156,39 @@ def run(cap, use_camera, reference_path, *, debug=False, moves_output='partia.tx
         raw_fields = None
         fields = tracker.update(board, detect_for_tracker)
 
-        # Rekonstrukcja jest uruchamiana wyłącznie dla zatwierdzonego stanu.
-        # Surowa detekcja i klatki z zaslonieta plansza nie zmieniaja historii.
         if (not tracker.blocked and tracker.state is not None
                 and tracker.reads >= tracker.required_reads):
+            board_before = (
+                reconstructor.previous_state.copy()
+                if reconstructor.previous_state is not None else None
+            )
             game_event = reconstructor.update(tracker.state)
             if game_event is not None:
                 if game_event['type'] == 'move':
                     print(game_event['message'])
                     utils.save_game_notation(reconstructor.history, moves_output)
+                    if board_before is not None:
+                        analysis = utils.analyze_move(board_before, game_event, depth=engine_depth)
+                        strategic_analysis.append(analysis)
+                        utils.save_strategic_analysis(strategic_analysis, analysis_output)
+                        print(f"[ETAP 4] Silnik: {analysis['best_notation']} ({analysis['best_score']:.1f}) | "
+                              f"Gracz: {analysis['player_score']:.1f} | roznica: {analysis['score_diff']:+.1f}")
                 elif game_event['type'] == 'recovered':
                     print('[REKONSTRUKCJA] ' + game_event['message'])
+                    state_cursor = board_before
                     for recovered_move in game_event['moves']:
                         print(recovered_move['message'])
+                        if state_cursor is not None:
+                            analysis = utils.analyze_move(state_cursor, recovered_move, depth=engine_depth)
+                            strategic_analysis.append(analysis)
+                            print(f"[ETAP 4] Silnik: {analysis['best_notation']} ({analysis['best_score']:.1f}) | "
+                                  f"Gracz: {analysis['player_score']:.1f} | roznica: {analysis['score_diff']:+.1f}")
+                            legal = utils.generate_legal_moves(state_cursor, recovered_move['side'])
+                            key = (tuple(recovered_move['path']), tuple(recovered_move['captured']), recovered_move['promotion'])
+                            matched = next((m for m in legal if (tuple(m['path']), tuple(m['captured']), m['promotion']) == key), None)
+                            state_cursor = matched['states_after'][-1] if matched is not None else None
                     utils.save_game_notation(reconstructor.history, moves_output)
+                    utils.save_strategic_analysis(strategic_analysis, analysis_output)
                 else:
                     squares = ', '.join(game_event.get('changed_squares', []))
                     print(f"[REKONSTRUKCJA] {game_event['message']} Zmienione pola: {squares}")
@@ -238,7 +258,9 @@ def run(cap, use_camera, reference_path, *, debug=False, moves_output='partia.tx
                 if index > 0 and cap.set(cv2.CAP_PROP_POS_FRAMES, index - 1):
                     tracker.reset()
                     reconstructor.reset(wait_for_start_position=False)
+                    strategic_analysis.clear()
                     utils.save_game_notation(reconstructor.history, moves_output)
+                    utils.save_strategic_analysis(strategic_analysis, analysis_output)
                     confirmation = 'Potwierdzanie po cofnieciu'
                     break
             elif key in (ord('j'), ord('J'), ord('l'), ord('L')):
@@ -252,7 +274,9 @@ def run(cap, use_camera, reference_path, *, debug=False, moves_output='partia.tx
                     if target != index and cap.set(cv2.CAP_PROP_POS_FRAMES, target):
                         tracker.reset()
                         reconstructor.reset(wait_for_start_position=False)
+                        strategic_analysis.clear()
                         utils.save_game_notation(reconstructor.history, moves_output)
+                        utils.save_strategic_analysis(strategic_analysis, analysis_output)
                         confirmation = 'Potwierdzanie po skoku'
                         break
             if not paused:
@@ -267,6 +291,8 @@ def main():
     parser.add_argument('--empty-reference', help='pelna klatka z pusta plansza, w ukladzie zrodla')
     parser.add_argument('--debug', action='store_true', help='skroty i licznik klatek w pliku wideo')
     parser.add_argument('--moves-output', default='partia.txt', help='plik z odtworzona notacja partii')
+    parser.add_argument('--analysis-output', default='analiza_strategiczna.txt', help='plik z analiza strategiczna etapu 4')
+    parser.add_argument('--engine-depth', type=int, default=3, help='glebokosc przeszukiwania silnika Minimax')
     args = parser.parse_args()
 
     use_camera = args.camera is not None
@@ -279,7 +305,8 @@ def main():
         if not use_camera:
             cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0)
         run(cap, use_camera, args.empty_reference, debug=args.debug,
-            moves_output=args.moves_output)
+            moves_output=args.moves_output, analysis_output=args.analysis_output,
+            engine_depth=args.engine_depth)
     finally:
         cap.release()
         cv2.destroyAllWindows()
