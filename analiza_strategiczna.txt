@@ -1,0 +1,6 @@
+Ruch 1 (white): gracz=c3 -> d4 (5.0) | silnik=c3 -> d4 (5.0) | OPTYMALNY
+Ruch 2 (black): gracz=f6 -> e5 (-0.0) | silnik=b6 -> c5 (-0.0) | OPTYMALNY
+Ruch 3 (white): gracz=d4 x f6 (bicie) (-3.0) | silnik=g3 -> f4 (5.0) | roznica: -8.0
+Ruch 4 (black): gracz=g7 x e5 (bicie) (8.0) | silnik=g7 x e5 (bicie) (8.0) | OPTYMALNY
+Ruch 5 (white): gracz=a3 -> b4 (-5.0) | silnik=g3 -> f4 (-3.0) | roznica: -2.0
+Ruch 6 (black): gracz=d6 -> c5 (-211.0) | silnik=b6 -> c5 (12.0) | roznica: -223.0
